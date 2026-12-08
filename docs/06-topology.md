@@ -38,6 +38,9 @@ NETWORK_SUBGRAPH_URL=http://gib-topology-adapter:7601/
 - The adapter's `/health` reports unhealthy until the key is set, and the gateway
   `depends_on` it being healthy — so a missing key fails fast at boot instead of
   looping.
+- The adapter never prints the key: `/health` and the startup log show only
+  scheme and host, with the query string, userinfo and key-like path segments
+  masked. `/health` therefore cannot be used to recover the upstream key.
 - This is the **pragmatic path while no free public network-subgraph source
   exists**, not an endorsement of a permanent Studio dependency. It keeps you off
   the escrow/whitelist treadmill just to bootstrap topology.
