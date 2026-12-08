@@ -216,11 +216,15 @@ pub async fn fetch_topology_counts(url: &str, auth: &str) -> Result<(u64, u64)> 
     if !auth.is_empty() {
         req = req.bearer_auth(auth);
     }
+    // reqwest's Display appends "for url (<full url>)"; the topology URL can
+    // carry an API key, so drop it from every error before it can be printed.
     let outer: serde_json::Value = req
         .send()
-        .await?
+        .await
+        .map_err(reqwest::Error::without_url)?
         .json()
         .await
+        .map_err(reqwest::Error::without_url)
         .context("topology response")?;
     // Unwrap the indexer-service envelope if present; else accept raw {data}.
     let inner_str = outer.get("graphQLResponse").and_then(|v| v.as_str());
@@ -294,6 +298,23 @@ pub fn verify_rav(
 mod tests {
     use super::*;
     use thegraph_core::alloy::signers::local::PrivateKeySigner;
+
+    /// The topology URL may carry an API key; no error rendering may echo it.
+    #[tokio::test]
+    async fn topology_errors_do_not_leak_url_key() {
+        // Port 1 on loopback: connection refused, so reqwest builds a send error.
+        let url = "http://FAKEUSER0123456789ABCDEF:pw@127.0.0.1:1/api/FAKEKEY0123456789ABCDEF/x?apikey=FAKEQUERY0123456789ABCDEF";
+        let e = fetch_topology_counts(url, "").await.unwrap_err();
+        for rendered in [e.to_string(), format!("{e:#}"), format!("{e:?}")] {
+            for key in [
+                "FAKEKEY0123456789ABCDEF",
+                "FAKEQUERY0123456789ABCDEF",
+                "FAKEUSER0123456789ABCDEF",
+            ] {
+                assert!(!rendered.contains(key), "leaked {key} in: {rendered}");
+            }
+        }
+    }
 
     fn test_cfg() -> Config {
         Config {
