@@ -39,8 +39,10 @@ Stdlib only — no third-party deps.
 """
 import json
 import os
+import re
 import sys
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -65,14 +67,51 @@ HOST, _, PORT = _listen.partition(":")
 PORT = int(PORT or "7601")
 
 
-def _redacted_upstream():
-    """Show host + subgraph tail, never the key."""
+# A path segment that looks like a key: 16+ chars of [A-Za-z0-9_-] (hex
+# included), which covers API keys, bearer tokens and subgraph deployment ids.
+_KEY_SEGMENT = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+
+
+def redact_url(url):
+    """Return *url* with credentials and key material masked.
+
+    Keeps scheme and host so operators can still tell which upstream it is.
+    Drops the whole query string and fragment, masks userinfo (user:pass@),
+    masks the segment after ``/api/`` (the default gateway shape), and for any
+    other path shape masks segments that look like a key. Stdlib only.
+    """
     try:
-        pre, _, post = UPSTREAM_URL.partition("/api/")
-        tail = post.split("/subgraphs/id/")[-1][-8:] if "/subgraphs/id/" in post else "?"
-        return f"{pre}/api/<KEY>/subgraphs/id/…{tail}"
-    except Exception:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
         return "<unparseable>"
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = "***@" + netloc.rsplit("@", 1)[1]
+    segments = parts.path.split("/")
+    api_at = next((i for i, seg in enumerate(segments) if seg == "api"), None)
+    if api_at is not None and api_at + 1 < len(segments):
+        segments[api_at + 1] = "***"
+    else:
+        segments = ["***" if _KEY_SEGMENT.match(seg) else seg for seg in segments]
+    return urllib.parse.urlunsplit(
+        (parts.scheme, netloc, "/".join(segments), "", "")
+    )
+
+
+# Free-text counterparts: exception messages and upstream error bodies may
+# echo only the request URI (e.g. http.client.InvalidURL), not the full URL.
+_QUERY_TEXT = re.compile(r"\?[^\s'\"<>]*")
+_API_SEGMENT = re.compile(r"(?<=/api/)[^/\s'\"?]+")
+_KEY_RUN = re.compile(r"[A-Za-z0-9_-]{16,}")
+_USERINFO_TEXT = re.compile(r"(?<=//)[^/\s@]+@")
+
+
+def redact_text(text):
+    """Mask query strings, userinfo and key-like runs in free text."""
+    text = _QUERY_TEXT.sub("", text)
+    text = _API_SEGMENT.sub("***", text)
+    text = _KEY_RUN.sub("***", text)
+    return _USERINFO_TEXT.sub("***@", text)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -94,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
             # Healthy only once configured — makes compose `service_healthy`
             # meaningful: the gateway won't boot into a broken topology loop.
             if UPSTREAM_URL:
-                self._send_json(200, {"ok": True, "upstream": _redacted_upstream()})
+                self._send_json(200, {"ok": True, "upstream": redact_url(UPSTREAM_URL)})
             else:
                 self._send_json(503, {"ok": False, "error": "STUDIO_API_KEY not set"})
         else:
@@ -121,11 +160,13 @@ class Handler(BaseHTTPRequestHandler):
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
-            detail = e.read().decode("utf-8", "replace")[:200]
+            # A WAF/error body can echo the requested URL or URI; never the key.
+            detail = redact_text(e.read().decode("utf-8", "replace"))[:200]
             self._send_json(200, {"error": f"upstream HTTP {e.code}: {detail}"})
             return
         except Exception as e:
-            self._send_json(200, {"error": f"upstream error: {e}"})
+            # Some urllib errors (e.g. InvalidURL) embed the URL or URI in str(e).
+            self._send_json(200, {"error": f"upstream error: {redact_text(str(e))}"})
             return
         # raw is `{"data": ...}`. Re-wrap into the indexer-service envelope the
         # gateway parses. graphQLResponse is a STRING; attestation is null.
@@ -141,7 +182,7 @@ def main():
     srv = ThreadingHTTPServer((HOST, PORT), Handler)
     sys.stderr.write(
         f"gib topology-adapter listening on {HOST}:{PORT} -> "
-        f"{_redacted_upstream() if UPSTREAM_URL else '<unconfigured>'}\n"
+        f"{redact_url(UPSTREAM_URL) if UPSTREAM_URL else '<unconfigured>'}\n"
     )
     srv.serve_forever()
 
