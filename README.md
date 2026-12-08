@@ -107,6 +107,18 @@ folded into one repeatable command.
 **Boundary:** it stops at a verified *signed* RAV. On-chain RAV redemption is the collector
 contract's job, not gib's — deliberately untouched.
 
+### Render permissions check — `smoke/test-render-modes.sh`
+
+`scripts/render.sh` writes the signer and sender keys into `runtime/`. This check runs it in a
+throwaway copy of the project with a permissive umask and asserts `runtime/` is mode `700` and
+every file in it is mode `600` on **both** the success path and the JSON-validation-failure path
+— so a bad render can never leave a key world-readable. It uses dummy placeholder keys only and
+touches nothing in your real `runtime/`:
+
+```sh
+./smoke/test-render-modes.sh
+```
+
 Prefer a one-liner? A raw client query still works and returns a block number when funded (or a
 `402`/`bad indexers` when escrow is empty — which itself proves receipts were signed and
 dispatched):

@@ -2,6 +2,10 @@
 # Render runtime configs from .env + config/addresses.env + your key files.
 # Then deploy:  docker compose --env-file runtime/.env up -d
 set -euo pipefail
+# runtime/ holds the signer and sender keys. Restrict everything this script
+# creates, whatever umask the caller has, and tighten files left behind by an
+# earlier run — including when we die half-way (e.g. JSON validation fails).
+umask 077
 cd "$(dirname "$0")/.."
 
 [ -f .env ] || { echo "ERROR: copy .env.example to .env and fill it first." >&2; exit 1; }
@@ -65,7 +69,11 @@ fi
 export SELECTION_JSON
 
 # --- Render ----------------------------------------------------------------
-mkdir -p runtime
+# Create runtime/ and each output file at 700/600 *before* writing a secret
+# into it. `install` also fixes modes on files left by an earlier run.
+install -d -m 700 runtime
+install -m 600 /dev/null runtime/gateway.json
+install -m 600 /dev/null runtime/escrow-manager.json
 envsubst < config/gateway.json.tmpl        > runtime/gateway.json
 envsubst < config/escrow-manager.json.tmpl > runtime/escrow-manager.json
 
@@ -78,6 +86,7 @@ if command -v python3 >/dev/null; then
 fi
 
 # Compose env-file: .env values + addresses + injected keys (gitignored, mode 600).
+install -m 600 /dev/null runtime/.env
 {
   grep -vE '^\s*#|^\s*$' .env
   grep -vE '^\s*#|^\s*$' config/addresses.env
@@ -85,6 +94,7 @@ fi
   echo "SENDER_KEY=$SENDER_KEY"
 } > runtime/.env
 
+# Belt and braces: the files were already created 600 above.
 chmod 600 runtime/.env runtime/gateway.json runtime/escrow-manager.json
 echo "Rendered runtime/{gateway.json,escrow-manager.json,.env}"
 echo "Deploy with:  docker compose --env-file runtime/.env up -d"
