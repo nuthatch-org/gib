@@ -6,13 +6,18 @@ Run from the repo root:
 
 The keys here are obviously fake and must never appear in output.
 """
+import contextlib
+import http.server
+import io
 import json
 import os
+import threading
 import socket
 import subprocess
 import sys
 import time
 import unittest
+import urllib.error
 import urllib.request
 
 import adapter
@@ -139,6 +144,106 @@ class HealthAndLogsTest(unittest.TestCase):
         for key in (DEFAULT_KEY, QUERY_KEY):
             self.assertNotIn(key, body)
             self.assertNotIn(key, logs)
+
+
+class _EchoUpstream(http.server.BaseHTTPRequestHandler):
+    """Fake upstream whose 403 body echoes the request URI, like a WAF."""
+
+    def do_POST(self):
+        body = f"Forbidden: {self.path} blocked".encode()
+        self.send_response(403)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def _free_port():
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def _run_adapter_post(upstream_url):
+    """Start the adapter on upstream_url, POST once, return (body, logs)."""
+    port = _free_port()
+    env = dict(os.environ)
+    env.update(
+        UPSTREAM_URL=upstream_url,
+        ADAPTER_LISTEN=f"127.0.0.1:{port}",
+        STUDIO_API_KEY="",
+    )
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(HERE, "adapter.py")],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    body = None
+    try:
+        deadline = time.time() + 10
+        while time.time() < deadline and body is None:
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/", data=b'{"query":"{x}"}', method="POST"
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = resp.read().decode()
+            except urllib.error.URLError:
+                time.sleep(0.05)
+    finally:
+        proc.terminate()
+        stdout, stderr = proc.communicate(timeout=5)
+    assert body is not None, "adapter did not answer POST"
+    return body, stdout + stderr
+
+
+class PostErrorPathsTest(unittest.TestCase):
+    """Every POST error path: response body and logs must not carry the key."""
+
+    def assert_clean(self, body, logs):
+        for key in (DEFAULT_KEY, QUERY_KEY, USERINFO_KEY, PATH_KEY):
+            self.assertNotIn(key, body)
+            self.assertNotIn(key, logs)
+
+    def test_upstream_http_error_body_echoing_uri(self):
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _EchoUpstream)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_port}/api/{DEFAULT_KEY}/x?apikey={QUERY_KEY}"
+            body, logs = _run_adapter_post(url)
+        finally:
+            srv.shutdown()
+        self.assertIn("upstream HTTP 403", body)
+        self.assert_clean(body, logs)
+
+    def test_unreachable_upstream(self):
+        url = f"http://{USERINFO_KEY}:pw@127.0.0.1:{_free_port()}/api/{DEFAULT_KEY}?k={QUERY_KEY}"
+        body, logs = _run_adapter_post(url)
+        self.assertIn("upstream error", body)
+        self.assert_clean(body, logs)
+
+    def test_malformed_upstream_url(self):
+        # urllib raises ValueError("unknown url type: '<url>'") at Request().
+        body, logs = _run_adapter_post(f"{PATH_KEY}/api/{DEFAULT_KEY}?k={QUERY_KEY}")
+        self.assertIn("upstream error", body)
+        self.assert_clean(body, logs)
+
+    def test_server_handle_error_is_redacted(self):
+        buf = io.StringIO()
+        try:
+            raise ValueError(f"unknown url type: 'https://h/api/{DEFAULT_KEY}?k={QUERY_KEY}'")
+        except ValueError:
+            with contextlib.redirect_stderr(buf):
+                adapter.Server.handle_error(None, None, ("127.0.0.1", 0))
+        out = buf.getvalue()
+        self.assertIn("request error", out)
+        self.assertNotIn(DEFAULT_KEY, out)
+        self.assertNotIn(QUERY_KEY, out)
+        self.assertNotIn("Traceback", out)
 
 
 if __name__ == "__main__":

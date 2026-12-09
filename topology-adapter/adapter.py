@@ -77,8 +77,8 @@ def redact_url(url):
 
     Keeps scheme and host so operators can still tell which upstream it is.
     Drops the whole query string and fragment, masks userinfo (user:pass@),
-    masks the segment after ``/api/`` (the default gateway shape), and for any
-    other path shape masks segments that look like a key. Stdlib only.
+    masks every segment that looks like a key, plus whatever follows ``/api/``
+    (the default gateway shape). Stdlib only.
     """
     try:
         parts = urllib.parse.urlsplit(url)
@@ -89,10 +89,9 @@ def redact_url(url):
         netloc = "***@" + netloc.rsplit("@", 1)[1]
     segments = parts.path.split("/")
     api_at = next((i for i, seg in enumerate(segments) if seg == "api"), None)
+    segments = ["***" if _KEY_SEGMENT.match(seg) else seg for seg in segments]
     if api_at is not None and api_at + 1 < len(segments):
         segments[api_at + 1] = "***"
-    else:
-        segments = ["***" if _KEY_SEGMENT.match(seg) else seg for seg in segments]
     return urllib.parse.urlunsplit(
         (parts.scheme, netloc, "/".join(segments), "", "")
     )
@@ -146,17 +145,19 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0") or "0")
         body = self.rfile.read(length) if length else b""
         # Forward the gateway's GraphQL body verbatim to the keyed upstream.
-        req = urllib.request.Request(
-            UPSTREAM_URL,
-            data=body,
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
-                "Accept": "application/json",
-            },
-        )
+        # Request() is built inside the try: a malformed UPSTREAM_URL raises
+        # ValueError("unknown url type: '<full url>'") at construction.
         try:
+            req = urllib.request.Request(
+                UPSTREAM_URL,
+                data=body,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                },
+            )
             with urllib.request.urlopen(req, timeout=30) as resp:
                 raw = resp.read().decode("utf-8", "replace")
         except urllib.error.HTTPError as e:
@@ -173,13 +174,23 @@ class Handler(BaseHTTPRequestHandler):
         self._send_json(200, {"graphQLResponse": raw, "attestation": None})
 
 
+class Server(ThreadingHTTPServer):
+    def handle_error(self, request, client_address):
+        # The stock handler prints a full traceback to stderr, and exception
+        # text can carry the upstream URL. Log only a redacted one-liner.
+        exc = sys.exc_info()[1]
+        sys.stderr.write(
+            f"gib topology-adapter: request error: {redact_text(f'{type(exc).__name__}: {exc}')}\n"
+        )
+
+
 def main():
     if not UPSTREAM_URL:
         sys.stderr.write(
             "gib topology-adapter: STUDIO_API_KEY not set — /health will report 503 "
             "until configured (see .env.example TOPOLOGY_STUDIO_KEY).\n"
         )
-    srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = Server((HOST, PORT), Handler)
     sys.stderr.write(
         f"gib topology-adapter listening on {HOST}:{PORT} -> "
         f"{redact_url(UPSTREAM_URL) if UPSTREAM_URL else '<unconfigured>'}\n"
