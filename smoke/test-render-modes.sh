@@ -17,9 +17,12 @@ trap 'rm -rf "$WORK"' EXIT
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
+# File mode in octal: GNU stat first, then BSD/macOS stat.
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null; }
+
 assert_mode() { # base wanted relative-path
   local base="$1" want="$2" rel="$3" got
-  got="$(stat -c %a "$base/$rel" 2>/dev/null)" || fail "$rel is missing"
+  got="$(file_mode "$base/$rel")" || fail "$rel is missing"
   [ "$got" = "$want" ] || fail "$rel has mode $got, want $want"
   echo "ok: $rel is $want"
 }

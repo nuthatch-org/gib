@@ -1,0 +1,33 @@
+name: adapter-and-render
+
+# Runs the topology-adapter unit tests and the render.sh key-file mode check.
+# smoke.yml only covers smoke/** (the Rust crate), so these had no CI of their own.
+
+on:
+  push:
+    paths:
+      - "topology-adapter/**"
+      - "scripts/**"
+      - "smoke/test-render-modes.sh"
+      - ".github/workflows/adapter-and-render.yml"
+  pull_request:
+    paths:
+      - "topology-adapter/**"
+      - "scripts/**"
+      - "smoke/test-render-modes.sh"
+      - ".github/workflows/adapter-and-render.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  adapter-and-render:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Topology adapter compile and unit tests
+        run: |
+          python3 -m py_compile topology-adapter/adapter.py
+          python3 -m unittest discover -s topology-adapter -p 'test_*.py'
+      - name: Render-modes check
+        run: ./smoke/test-render-modes.sh
